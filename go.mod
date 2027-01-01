@@ -8,7 +8,7 @@ require (
 	github.com/tpm2-trust/go-tui-slim v0.0.0
 	github.com/tpm2-trust/go-uefi-slim v0.0.0
 	github.com/tpm2-trust/kira/core v0.0.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
