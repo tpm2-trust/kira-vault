@@ -1,80 +1,108 @@
 # kira-vault
 
-The vault of [kira](../kira)'s keyslots with the vault's salt. Such
-a keyslot's key is made from a password - held by the machine's TPM
-(unattended) or typed at the machine - and a salt kept here, wrapped so
-that only that machine's TPM opens it. At boot the machine's initrd asks
-for it, and the vault releases it only to a fresh TPM quote of a boot
-state that the machine's own signing key approved - at once, or once an
-operator approves, with a pepper if the keyslot was enrolled with one. Each
-record is encrypted under a key derived from one master in this vault's TPM,
-which works only under an approval of the vault's own boot state, signed in the
-same TPM behind the approval PIN; the master's backup, shown once at `init`, is the
-vault's only recovery secret.
+kira-vault is a small network service that holds one part of a disk's encryption key
+and hands it out only to a machine that proves it booted as expected. A machine
+protected by [kira](https://github.com/tpm2-trust/kira) asks the vault at boot; the
+vault checks a fresh, signed statement from the machine's **TPM** (the Trusted
+Platform Module, the security chip on the mainboard) about what was booted - a
+*TPM quote* - and only then releases its part, over TLS.
 
-**The documentation is kira's
-[docs/VAULT.md](../kira/docs/VAULT.md)**: the design and
-threat model, setting up both sides, the protocol, the release rules (§6.1),
-keys at rest and their approval (§6.2), the admin interface, the state directory,
-recovery (§6.5), the commands (§6.6), the control panel (§6.7) and the tests. The contract with kira is its core's Go
-package `github.com/tpm2-trust/kira/core/vaultproto`; this module requires
-the core module alone, pinned by the git submodule `kira/` (`replace`
-to `./kira/core` in go.mod).
+What this gives you on top of a key kept in the machine alone:
 
-## Build
+- a stolen machine can be **revoked**: it no longer unlocks, even if it boots normally;
+- a machine carried away from the network that reaches the vault does not unlock;
+- optionally, an **operator approves** each unlock, and may add a secret of their own
+  (a *pepper*) that no machine stores.
 
-```
-git clone --recurse-submodules ...   # or: git submodule update --init --recursive
-make build              # ./kira-vault, no cgo, the pinned core (GOWORK=off)
-make test               # unit tests, no TPM
-make test-integration   # with swtpm
-sudo make install       # /usr/bin and the systemd unit
-make container          # the image, the release binary alone (podman or docker)
-make test-container     # it builds, locks its memory; with VAULT_TEST_TPM=1 and a TPM, is made
-sudo make install-container   # the Quadlet for podman, with this host's tss group
+It is for people who run kira on servers or workstations and want unattended but
+revocable disk unlocking. The vault never sees the key itself and cannot open a disk.
+
+## How it fits
+
+kira-vault is one part of [tpm2-trust](https://github.com/tpm2-trust): the machine's
+side is [kira](https://github.com/tpm2-trust/kira); both speak the protocol in kira's
+core (`kira/core/vaultproto`), pinned here as the git submodule `kira/`.
+
+```mermaid
+flowchart LR
+  M["machine with kira<br/>(its boot image)"] -->|"TPM quote, over TLS"| V["kira-vault<br/>(a TPM of its own)"]
+  V -->|"its key part, wrapped for that machine's TPM"| M
+  O["operator (optional)"] -->|"approve, pepper"| V
 ```
 
-## In short
+## Status
+
+Experimental. Arch Linux and Debian. The design, its threats and its known limits are
+in kira's [docs/VAULT.md](https://github.com/tpm2-trust/kira/blob/dev/docs/VAULT.md).
+
+## Requirements
+
+- A Linux host for the vault with a **TPM 2.0**, Secure Boot on, and its state
+  directory (`/var/lib/kira-vault`) on an encrypted volume measured into PCR 15
+  (a PCR is a TPM register that records what was booted).
+- Go 1.26 to build; `swtpm` for the integration tests; podman or docker for the container.
+- TCP 8443 reachable from the machines (8444 for the optional operator interface).
+- The machines run [kira](https://github.com/tpm2-trust/kira) with network in their boot image.
+
+## Install
 
 ```
-vault#    kira-vault control                                          # the guided way; or by hand:
-vault#    kira-vault init --url https://vault.example:8443            # the PIN twice; write down the backup
-vault#    systemctl enable --now kira-vault                           # and open TCP 8443
-vault#    kira-vault token create --name db-03                        # prints the machine's command
-vault#    kira-vault tls root > vault-ca.pem                          # the machines' and operators' copy, no secret
-machine#  kira luks enrol /dev/sda2 --password tpm --salt vault --url … --pin … --token … --ca vault-ca.pem
-vault#    kira-vault status | devices | requests | audit
-vault#    kira-vault requests answer                                  # approve, deny or skip; asks a pepper
-vault#    kira-vault approve                                          # after a firmware or Secure Boot update
-vault#    kira-vault device revoke db-03                              # a machine reported stolen: for good
-vault#    kira-vault init --restore                                   # the TPM lost: the backup into another
+git clone --recurse-submodules https://github.com/tpm2-trust/kira-vault.git
+cd kira-vault
+make build              # ./kira-vault, static, built from the pinned core
+sudo make install       # /usr/bin/kira-vault and the systemd unit
 ```
 
-The operator interface (off by default) lets operators approve releases
-over the network, with the pepper of a device enrolled with one:
+Or as a container (podman, Quadlet): `make container` and `sudo make install-container`.
+All targets: [docs/BUILD.md](docs/BUILD.md).
+
+## Quick start
+
+On the vault host, as root:
 
 ```
-vault#    kira-vault config set operator-listen :8444    # serve stopped; or init --operator-listen :8444
-vault#    kira-vault operator add alice                  # prints the bearer token once, and a curl example
-anywhere$ curl --cacert vault-ca.pem -H "Authorization: Bearer $TOKEN" https://vault.example:8444/v1/requests
-anywhere$ curl --cacert vault-ca.pem -H "Authorization: Bearer $TOKEN" \
-            -d '{"pepper":"…"}' https://vault.example:8444/v1/requests/ID/approve
+kira-vault control                                  # the guided control panel; or by hand:
+kira-vault init --url https://vault.example:8443    # asks the approval PIN twice, shows the backup
+systemctl enable --now kira-vault
+kira-vault token create --name db-03                # prints the exact command for the machine
+kira-vault tls root > vault-ca.pem                  # the vault's TLS root, no secret: copy it to the machine
 ```
 
-It serves `GET /v1/requests`, `POST /v1/requests/{id}/approve` (body `{}`
-or `{"pepper":"…"}`), `POST /v1/requests/{id}/deny`, `GET /v1/devices` and
-`GET /v1/devices/{id}`, nothing else, over TLS with the vault's own root
-(`tls root`), which machines and operators verify the vault against.
+On the machine, run the line `token create` printed, for example:
 
-No TLS private key is a file: the root's key - the pin's - follows from the master and
-is in the vault's TPM beside it, and the leaf's key is made in memory at every start. A
-copy or a backup of the state directory cannot play the vault, and a restore of the
-master's backup keeps the pin (kira's `docs/VAULT.md`, §6.2).
+```
+kira luks enrol /dev/sda2 --password tpm --salt vault --url … --pin … --token … --ca vault-ca.pem
+```
 
-A keyslot enrolled with `--keyboard-pepper` takes a pepper of the person's that no device keeps: with
-every release the vault sends a seed for that boot, wrapped for the machine's TPM, and shows its
-one-time keyboard layout, in `kira-vault requests` (a request in state `released`) and in
-`layout` of `GET /v1/requests`, for 15 minutes, never in the audit. The person types the pepper at
-the machine through it (kira's docs/VAULT.md §12a).
+Then rebuild the machine's boot image; the next boot unlocks through the vault.
+More commands (requests, approvals, revocation, restore, the operator interface):
+[docs/USAGE.md](docs/USAGE.md). `kira-vault help` lists every command.
 
-`kira-vault help` lists every command.
+## Security notes
+
+- **Write down the backup** `init` shows once, and keep it offline: it is the vault's
+  only recovery secret if its TPM is lost (`kira-vault init --restore`).
+- The vault's records are encrypted under a key in its own TPM that works only in the
+  vault's approved boot state; a copy of its disk opens nothing. After a firmware or
+  Secure Boot update, run `kira-vault approve` (asks the approval PIN).
+- The vault refuses every machine whose Secure Boot is not on.
+- A pepper passes through the running vault's memory at each approval; the operator
+  interface has no roles. All known limits: kira's
+  [docs/VAULT.md §13](https://github.com/tpm2-trust/kira/blob/dev/docs/VAULT.md#13-known-limits).
+
+## Documentation
+
+- [docs/DESIGN.md](docs/DESIGN.md) - what the vault keeps, how it releases it, its TLS keys, where the full design is
+- [docs/USAGE.md](docs/USAGE.md) - the commands in short, the operator REST interface, the one-time keyboard
+- [docs/BUILD.md](docs/BUILD.md) - the Makefile: build, tests, install, container
+- kira's [docs/VAULT.md](https://github.com/tpm2-trust/kira/blob/dev/docs/VAULT.md) - the full documentation: design, threat model, protocol, setup of both sides, recovery, tests
+
+## Testing and contributing
+
+`make test` (unit tests), `make test-integration` (swtpm), `make test-container`;
+the end-to-end vault scenarios run in kira's `tools/vmtest.py`
+([docs/BUILD.md](docs/BUILD.md), kira's docs/VAULT.md §11).
+
+## License
+
+No license file in this repository yet.
