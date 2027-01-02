@@ -23,7 +23,9 @@ type Record struct {
 }
 
 // ParseMeasureLog reads systemd's log. A record that does not parse is an error: a
-// log that cannot be read whole replays to nothing.
+// log that cannot be read whole replays to nothing. A record of an NvPCR (systemd's
+// NV-index-backed registers: "nv_index" in place of "pcr") extends no PCR and is
+// left out: it changes no PCR's replay.
 func ParseMeasureLog(raw []byte) ([]Record, error) {
 	var out []Record
 	for i, rec := range bytes.Split(raw, []byte{0x1e}) {
@@ -32,7 +34,8 @@ func ParseMeasureLog(raw []byte) ([]Record, error) {
 			continue
 		}
 		var r struct {
-			PCR     *int `json:"pcr"`
+			PCR     *int    `json:"pcr"`
+			NVIndex *uint32 `json:"nv_index"`
 			Digests []struct {
 				HashAlg string `json:"hashAlg"`
 				Digest  string `json:"digest"`
@@ -41,8 +44,11 @@ func ParseMeasureLog(raw []byte) ([]Record, error) {
 				String string `json:"string"`
 			} `json:"content"`
 		}
-		if err := json.Unmarshal(rec, &r); err != nil || r.PCR == nil {
+		if err := json.Unmarshal(rec, &r); err != nil || (r.PCR == nil) == (r.NVIndex == nil) {
 			return nil, fmt.Errorf("record %d of systemd's measurement log does not parse", i)
+		}
+		if r.PCR == nil {
+			continue
 		}
 		out = append(out, Record{PCR: *r.PCR, Content: r.Content.String})
 		for _, d := range r.Digests {

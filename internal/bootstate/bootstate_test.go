@@ -1,6 +1,7 @@
 package bootstate
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -69,6 +70,19 @@ func TestMeasureLog(t *testing.T) {
 	}
 	if _, err := ParseMeasureLog([]byte("\x1e{not json}\n")); err == nil {
 		t.Error("a record that does not parse")
+	}
+	// systemd 258+ logs its NvPCRs' extends beside the PCRs': such a record
+	// changes no PCR's chain.
+	nv := "\x1e{\"nv_index\":30474753,\"digests\":[{\"hashAlg\":\"sha256\",\"digest\":\"" + digest("cryptsetup-keyslot:root") + "\"}],\"content_type\":\"systemd\",\"content\":{\"nvIndexName\":\"cryptsetup\",\"string\":\"cryptsetup-keyslot:root\"}}\n"
+	withNV, err := ParseMeasureLog([]byte(log + nv))
+	if err != nil || len(withNV) != 3 {
+		t.Fatalf("a log with an NvPCR record: %v %v", withNV, err)
+	}
+	if c, _ := MeasureChain(withNV, 15); !bytes.Equal(c, chain) {
+		t.Error("an NvPCR record changed PCR 15's chain")
+	}
+	if _, err := ParseMeasureLog([]byte("\x1e{\"digests\":[]}\n")); err == nil {
+		t.Error("a record of neither a PCR nor an NvPCR")
 	}
 	noBank, _ := ParseMeasureLog([]byte("\x1e{\"pcr\":15,\"digests\":[{\"hashAlg\":\"sha1\",\"digest\":\"00\"}]}\n"))
 	if _, err := MeasureChain(noBank, 15); err == nil {
